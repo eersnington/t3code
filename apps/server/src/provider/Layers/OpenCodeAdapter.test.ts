@@ -51,6 +51,15 @@ type MessageEntry = {
   parts: Array<unknown>;
 };
 
+function toGlobalTestEvent(event: unknown) {
+  return typeof event === "object" && event !== null && "directory" in event && "payload" in event
+    ? event
+    : {
+        directory: process.cwd(),
+        payload: event,
+      };
+}
+
 const runtimeMock = {
   state: {
     startCalls: [] as string[],
@@ -69,7 +78,10 @@ const runtimeMock = {
     keepSubscribedStreamOpen: false,
   },
   publishSubscribedEvent(event: unknown) {
-    this.state.subscribedEvents.push(event);
+    this.state.subscribedEvents.push({
+      directory: process.cwd(),
+      payload: event,
+    });
     const waiters = this.state.subscribedEventWaiters.splice(0);
     for (const wake of waiters) {
       wake();
@@ -175,15 +187,15 @@ const OpenCodeRuntimeTestDouble: OpenCodeRuntimeShape = {
               : runtimeMock.state.messages;
         },
       },
-      event: {
-        subscribe: async (_input?: unknown, options?: { readonly signal?: AbortSignal }) => ({
+      global: {
+        event: async (options?: { readonly signal?: AbortSignal }) => ({
           stream: (async function* () {
             let index = 0;
             while (options?.signal?.aborted !== true) {
               while (index < runtimeMock.state.subscribedEvents.length) {
                 const event = runtimeMock.state.subscribedEvents[index];
                 index += 1;
-                yield event;
+                yield toGlobalTestEvent(event);
               }
               if (!runtimeMock.state.keepSubscribedStreamOpen) {
                 return;
@@ -478,6 +490,131 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
       assert.equal(events.at(-1)?.turnId, started.turnId);
       assert.equal(session?.status, "ready");
       assert.equal(session?.activeTurnId, undefined);
+    }),
+  );
+
+  it.effect("rejects overlapping turns without replacing the active turn", () =>
+    Effect.gen(function* () {
+      const adapter = yield* OpenCodeAdapter;
+      const threadId = asThreadId("thread-overlapping-turns");
+      runtimeMock.state.keepSubscribedStreamOpen = true;
+      const eventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.filter((event) => event.threadId === threadId),
+        Stream.take(4),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("opencode"),
+        threadId,
+        runtimeMode: "full-access",
+      });
+      const started = yield* adapter.sendTurn({
+        threadId,
+        input: "First prompt",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("opencode"),
+          model: "openai/gpt-5",
+        },
+      });
+
+      const secondSendError = yield* adapter
+        .sendTurn({
+          threadId,
+          input: "Second prompt",
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("opencode"),
+            model: "openai/gpt-5",
+          },
+        })
+        .pipe(Effect.flip);
+
+      const runningSession = (yield* adapter.listSessions()).find(
+        (entry) => entry.threadId === threadId,
+      );
+      assert.equal(secondSendError._tag, "ProviderAdapterValidationError");
+      assert.equal(runningSession?.activeTurnId, started.turnId);
+      assert.equal(runtimeMock.state.promptCalls.length, 1);
+
+      runtimeMock.publishSubscribedEvent({
+        type: "session.status",
+        properties: {
+          sessionID: "http://127.0.0.1:9999/session",
+          status: {
+            type: "idle",
+          },
+        },
+      });
+      runtimeMock.state.keepSubscribedStreamOpen = false;
+
+      const events = Array.from(yield* Fiber.join(eventsFiber).pipe(Effect.timeout("1 second")));
+      const completedSession = (yield* adapter.listSessions()).find(
+        (entry) => entry.threadId === threadId,
+      );
+      assert.deepEqual(
+        events.map((event) => event.type),
+        ["session.started", "thread.started", "turn.started", "turn.completed"],
+      );
+      assert.equal(events.at(-1)?.turnId, started.turnId);
+      assert.equal(completedSession?.status, "ready");
+      assert.equal(completedSession?.activeTurnId, undefined);
+    }),
+  );
+
+  it.effect("ignores OpenCode global events from a different directory", () =>
+    Effect.gen(function* () {
+      const adapter = yield* OpenCodeAdapter;
+      const threadId = asThreadId("thread-global-other-directory");
+      runtimeMock.state.keepSubscribedStreamOpen = true;
+      const eventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.filter((event) => event.threadId === threadId),
+        Stream.take(4),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("opencode"),
+        threadId,
+        runtimeMode: "full-access",
+      });
+      yield* adapter.sendTurn({
+        threadId,
+        input: "Ignore the wrong workspace",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("opencode"),
+          model: "openai/gpt-5",
+        },
+      });
+      runtimeMock.state.subscribedEvents.push({
+        directory: "/tmp/not-this-project",
+        payload: {
+          type: "session.status",
+          properties: {
+            sessionID: "http://127.0.0.1:9999/session",
+            status: {
+              type: "idle",
+            },
+          },
+        },
+      });
+      runtimeMock.publishSubscribedEvent({
+        type: "session.status",
+        properties: {
+          sessionID: "http://127.0.0.1:9999/session",
+          status: {
+            type: "idle",
+          },
+        },
+      });
+      runtimeMock.state.keepSubscribedStreamOpen = false;
+
+      const events = Array.from(yield* Fiber.join(eventsFiber).pipe(Effect.timeout("1 second")));
+      assert.deepEqual(
+        events.map((event) => event.type),
+        ["session.started", "thread.started", "turn.started", "turn.completed"],
+      );
     }),
   );
 
@@ -957,31 +1094,40 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
       const nativeThreadIds: Array<string | null> = [];
       runtimeMock.state.subscribedEvents = [
         {
-          type: "message.updated",
-          properties: {
-            info: {
-              id: "msg-missing-session",
-              role: "assistant",
+          directory: process.cwd(),
+          payload: {
+            type: "message.updated",
+            properties: {
+              info: {
+                id: "msg-missing-session",
+                role: "assistant",
+              },
             },
           },
         },
         {
-          type: "message.updated",
-          properties: {
-            sessionID: "http://127.0.0.1:9999/other-session",
-            info: {
-              id: "msg-other-session",
-              role: "assistant",
+          directory: process.cwd(),
+          payload: {
+            type: "message.updated",
+            properties: {
+              sessionID: "http://127.0.0.1:9999/other-session",
+              info: {
+                id: "msg-other-session",
+                role: "assistant",
+              },
             },
           },
         },
         {
-          type: "message.updated",
-          properties: {
-            sessionID: "http://127.0.0.1:9999/session",
-            info: {
-              id: "msg-native-log",
-              role: "assistant",
+          directory: process.cwd(),
+          payload: {
+            type: "message.updated",
+            properties: {
+              sessionID: "http://127.0.0.1:9999/session",
+              info: {
+                id: "msg-native-log",
+                role: "assistant",
+              },
             },
           },
         },
@@ -1062,12 +1208,15 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
     Effect.gen(function* () {
       runtimeMock.state.subscribedEvents = [
         {
-          type: "message.updated",
-          properties: {
-            sessionID: "http://127.0.0.1:9999/session",
-            info: {
-              id: "msg-native-log-failure",
-              role: "assistant",
+          directory: process.cwd(),
+          payload: {
+            type: "message.updated",
+            properties: {
+              sessionID: "http://127.0.0.1:9999/session",
+              info: {
+                id: "msg-native-log-failure",
+                role: "assistant",
+              },
             },
           },
         },
