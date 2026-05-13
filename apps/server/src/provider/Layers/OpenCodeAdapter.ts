@@ -400,6 +400,57 @@ function sessionErrorMessage(error: unknown): string {
     : "OpenCode session failed.";
 }
 
+function openCodeEventSessionId(event: OpenCodeSubscribedEvent): string | undefined {
+  const sessionId = "sessionID" in event.properties ? event.properties.sessionID : undefined;
+  return typeof sessionId === "string" ? sessionId : undefined;
+}
+
+function clearActiveOpenCodeTurn(context: OpenCodeSessionContext) {
+  context.activeTurnId = undefined;
+  context.activeAgent = undefined;
+  context.activeVariant = undefined;
+}
+
+function openCodeRuntimeErrorStatus(cause: OpenCodeRuntimeError): number | undefined {
+  const rawCause = cause.cause;
+  if (!rawCause || typeof rawCause !== "object" || !("response" in rawCause)) {
+    return undefined;
+  }
+  const response = rawCause.response;
+  if (!response || typeof response !== "object" || !("status" in response)) {
+    return undefined;
+  }
+  return typeof response.status === "number" ? response.status : undefined;
+}
+
+function isOpenCodeAbortAlreadySettled(cause: unknown): boolean {
+  if (OpenCodeRuntimeError.is(cause) && openCodeRuntimeErrorStatus(cause) === 404) {
+    return true;
+  }
+  const detail = OpenCodeRuntimeError.is(cause)
+    ? cause.detail.toLowerCase()
+    : openCodeRuntimeErrorDetail(cause).toLowerCase();
+  return (
+    detail.includes("status=404") ||
+    detail.includes("not found") ||
+    detail.includes("already gone") ||
+    detail.includes("unknown session") ||
+    detail.includes("no session")
+  );
+}
+
+function providerRequestErrorFromCause(
+  method: string,
+  cause: unknown,
+): ProviderAdapterRequestError {
+  return new ProviderAdapterRequestError({
+    provider: PROVIDER,
+    method,
+    detail: OpenCodeRuntimeError.is(cause) ? cause.detail : openCodeRuntimeErrorDetail(cause),
+    cause,
+  });
+}
+
 function updateProviderSession(
   context: OpenCodeSessionContext,
   patch: Partial<ProviderSession>,
@@ -636,8 +687,7 @@ export function makeOpenCodeAdapter(
       context: OpenCodeSessionContext,
       event: OpenCodeSubscribedEvent,
     ) {
-      const payloadSessionId =
-        "properties" in event ? (event.properties as { sessionID?: unknown }).sessionID : undefined;
+      const payloadSessionId = openCodeEventSessionId(event);
       if (payloadSessionId !== context.openCodeSessionId) {
         return;
       }
@@ -888,27 +938,20 @@ export function makeOpenCodeAdapter(
           }
 
           if (event.properties.status.type === "idle" && turnId) {
-            context.activeTurnId = undefined;
-            yield* updateProviderSession(context, { status: "ready" }, { clearActiveTurnId: true });
-            yield* emit({
-              ...(yield* buildEventBase({
-                threadId: context.session.threadId,
-                turnId,
-                raw: event,
-              })),
-              type: "turn.completed",
-              payload: {
-                state: "completed",
-              },
-            });
+            yield* completeActiveOpenCodeTurn(context, event);
           }
+          break;
+        }
+
+        case "session.idle": {
+          yield* completeActiveOpenCodeTurn(context, event);
           break;
         }
 
         case "session.error": {
           const message = sessionErrorMessage(event.properties.error);
           const activeTurnId = context.activeTurnId;
-          context.activeTurnId = undefined;
+          clearActiveOpenCodeTurn(context);
           yield* updateProviderSession(
             context,
             {
@@ -949,6 +992,29 @@ export function makeOpenCodeAdapter(
         default:
           break;
       }
+    });
+
+    const completeActiveOpenCodeTurn = Effect.fn("completeActiveOpenCodeTurn")(function* (
+      context: OpenCodeSessionContext,
+      event: OpenCodeSubscribedEvent,
+    ) {
+      const turnId = context.activeTurnId;
+      if (!turnId) {
+        return;
+      }
+      clearActiveOpenCodeTurn(context);
+      yield* updateProviderSession(context, { status: "ready" }, { clearActiveTurnId: true });
+      yield* emit({
+        ...(yield* buildEventBase({
+          threadId: context.session.threadId,
+          turnId,
+          raw: event,
+        })),
+        type: "turn.completed",
+        payload: {
+          state: "completed",
+        },
+      });
     });
 
     const startEventPump = Effect.fn("startEventPump")(function* (context: OpenCodeSessionContext) {
@@ -1222,9 +1288,7 @@ export function makeOpenCodeAdapter(
         // already produced the right shape.
         Effect.tapError((requestError) =>
           Effect.gen(function* () {
-            context.activeTurnId = undefined;
-            context.activeAgent = undefined;
-            context.activeVariant = undefined;
+            clearActiveOpenCodeTurn(context);
             yield* updateProviderSession(
               context,
               {
@@ -1257,14 +1321,40 @@ export function makeOpenCodeAdapter(
     const interruptTurn: OpenCodeAdapterShape["interruptTurn"] = Effect.fn("interruptTurn")(
       function* (threadId, turnId) {
         const context = ensureSessionContext(sessions, threadId);
-        yield* runOpenCodeSdk("session.abort", () =>
+        const activeTurnId = context.activeTurnId;
+        if (turnId !== undefined && turnId !== activeTurnId) {
+          return;
+        }
+        const interruptedTurnId = turnId ?? activeTurnId;
+        const abortExit = yield* runOpenCodeSdk("session.abort", () =>
           context.client.session.abort({ sessionID: context.openCodeSessionId }),
-        ).pipe(Effect.mapError(toRequestError));
-        if (turnId ?? context.activeTurnId) {
+        ).pipe(Effect.exit);
+        if (Exit.isFailure(abortExit)) {
+          const cause = Cause.squash(abortExit.cause);
+          if (!isOpenCodeAbortAlreadySettled(cause)) {
+            const error = providerRequestErrorFromCause("session.abort", cause);
+            clearActiveOpenCodeTurn(context);
+            yield* updateProviderSession(
+              context,
+              {
+                status: "error",
+                lastError: error.detail,
+              },
+              { clearActiveTurnId: true },
+            );
+            return yield* error;
+          }
+        }
+        if (interruptedTurnId !== undefined && context.activeTurnId !== interruptedTurnId) {
+          return;
+        }
+        clearActiveOpenCodeTurn(context);
+        yield* updateProviderSession(context, { status: "ready" }, { clearActiveTurnId: true });
+        if (interruptedTurnId) {
           yield* emit({
             ...(yield* buildEventBase({
               threadId,
-              turnId: turnId ?? context.activeTurnId,
+              turnId: interruptedTurnId,
             })),
             type: "turn.aborted",
             payload: {

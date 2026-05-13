@@ -18,6 +18,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
+  TurnId,
 } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
 import { ServerConfig } from "../../config.ts";
@@ -56,6 +57,7 @@ const runtimeMock = {
     sessionCreateUrls: [] as string[],
     authHeaders: [] as Array<string | null>,
     abortCalls: [] as string[],
+    abortError: null as Error | null,
     closeCalls: [] as string[],
     revertCalls: [] as Array<{ sessionID: string; messageID?: string }>,
     promptCalls: [] as Array<unknown>,
@@ -63,12 +65,22 @@ const runtimeMock = {
     closeError: null as Error | null,
     messages: [] as MessageEntry[],
     subscribedEvents: [] as unknown[],
+    subscribedEventWaiters: [] as Array<() => void>,
+    keepSubscribedStreamOpen: false,
+  },
+  publishSubscribedEvent(event: unknown) {
+    this.state.subscribedEvents.push(event);
+    const waiters = this.state.subscribedEventWaiters.splice(0);
+    for (const wake of waiters) {
+      wake();
+    }
   },
   reset() {
     this.state.startCalls.length = 0;
     this.state.sessionCreateUrls.length = 0;
     this.state.authHeaders.length = 0;
     this.state.abortCalls.length = 0;
+    this.state.abortError = null;
     this.state.closeCalls.length = 0;
     this.state.revertCalls.length = 0;
     this.state.promptCalls.length = 0;
@@ -76,6 +88,8 @@ const runtimeMock = {
     this.state.closeError = null;
     this.state.messages = [];
     this.state.subscribedEvents = [];
+    this.state.subscribedEventWaiters = [];
+    this.state.keepSubscribedStreamOpen = false;
   },
 };
 
@@ -131,6 +145,9 @@ const OpenCodeRuntimeTestDouble: OpenCodeRuntimeShape = {
         },
         abort: async ({ sessionID }: { sessionID: string }) => {
           runtimeMock.state.abortCalls.push(sessionID);
+          if (runtimeMock.state.abortError) {
+            throw runtimeMock.state.abortError;
+          }
         },
         promptAsync: async (input: unknown) => {
           runtimeMock.state.promptCalls.push(input);
@@ -159,10 +176,30 @@ const OpenCodeRuntimeTestDouble: OpenCodeRuntimeShape = {
         },
       },
       event: {
-        subscribe: async () => ({
+        subscribe: async (_input?: unknown, options?: { readonly signal?: AbortSignal }) => ({
           stream: (async function* () {
-            for (const event of runtimeMock.state.subscribedEvents) {
-              yield event;
+            let index = 0;
+            while (options?.signal?.aborted !== true) {
+              while (index < runtimeMock.state.subscribedEvents.length) {
+                const event = runtimeMock.state.subscribedEvents[index];
+                index += 1;
+                yield event;
+              }
+              if (!runtimeMock.state.keepSubscribedStreamOpen) {
+                return;
+              }
+              const shouldContinue = await new Promise<boolean>((resolve) => {
+                if (options?.signal?.aborted === true) {
+                  resolve(false);
+                  return;
+                }
+                const abort = () => resolve(false);
+                options?.signal?.addEventListener("abort", abort, { once: true });
+                runtimeMock.state.subscribedEventWaiters.push(() => resolve(true));
+              });
+              if (!shouldContinue) {
+                return;
+              }
             }
           })(),
         }),
@@ -392,6 +429,259 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
       assert.equal(sessions[0]?.status, "ready");
       assert.equal(sessions[0]?.activeTurnId, undefined);
       assert.equal(sessions[0]?.lastError, "prompt failed");
+    }),
+  );
+
+  it.effect("completes the active turn when OpenCode emits an idle session status", () =>
+    Effect.gen(function* () {
+      const adapter = yield* OpenCodeAdapter;
+      const threadId = asThreadId("thread-session-status-idle");
+      runtimeMock.state.keepSubscribedStreamOpen = true;
+      const eventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.filter((event) => event.threadId === threadId),
+        Stream.take(4),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("opencode"),
+        threadId,
+        runtimeMode: "full-access",
+      });
+      const started = yield* adapter.sendTurn({
+        threadId,
+        input: "Finish cleanly",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("opencode"),
+          model: "openai/gpt-5",
+        },
+      });
+      runtimeMock.publishSubscribedEvent({
+        type: "session.status",
+        properties: {
+          sessionID: "http://127.0.0.1:9999/session",
+          status: {
+            type: "idle",
+          },
+        },
+      });
+      runtimeMock.state.keepSubscribedStreamOpen = false;
+
+      const events = Array.from(yield* Fiber.join(eventsFiber).pipe(Effect.timeout("1 second")));
+      const sessions = yield* adapter.listSessions();
+      const session = sessions.find((entry) => entry.threadId === threadId);
+      assert.deepEqual(
+        events.map((event) => event.type),
+        ["session.started", "thread.started", "turn.started", "turn.completed"],
+      );
+      assert.equal(events.at(-1)?.turnId, started.turnId);
+      assert.equal(session?.status, "ready");
+      assert.equal(session?.activeTurnId, undefined);
+    }),
+  );
+
+  it.effect("completes the active turn when OpenCode emits deprecated session.idle", () =>
+    Effect.gen(function* () {
+      const adapter = yield* OpenCodeAdapter;
+      const threadId = asThreadId("thread-session-idle");
+      runtimeMock.state.keepSubscribedStreamOpen = true;
+      const eventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.filter((event) => event.threadId === threadId),
+        Stream.take(4),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("opencode"),
+        threadId,
+        runtimeMode: "full-access",
+      });
+      const started = yield* adapter.sendTurn({
+        threadId,
+        input: "Finish cleanly",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("opencode"),
+          model: "openai/gpt-5",
+        },
+      });
+      runtimeMock.publishSubscribedEvent({
+        type: "session.idle",
+        properties: {
+          sessionID: "http://127.0.0.1:9999/session",
+        },
+      });
+      runtimeMock.state.keepSubscribedStreamOpen = false;
+
+      const events = Array.from(yield* Fiber.join(eventsFiber).pipe(Effect.timeout("1 second")));
+      const sessions = yield* adapter.listSessions();
+      const session = sessions.find((entry) => entry.threadId === threadId);
+      assert.deepEqual(
+        events.map((event) => event.type),
+        ["session.started", "thread.started", "turn.started", "turn.completed"],
+      );
+      assert.equal(events.at(-1)?.type, "turn.completed");
+      assert.equal(events.at(-1)?.turnId, started.turnId);
+      assert.equal(session?.status, "ready");
+      assert.equal(session?.activeTurnId, undefined);
+    }),
+  );
+
+  it.effect("clears active session state after interrupting a turn", () =>
+    Effect.gen(function* () {
+      const adapter = yield* OpenCodeAdapter;
+      const threadId = asThreadId("thread-interrupt-turn");
+      const eventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.filter((event) => event.threadId === threadId),
+        Stream.take(4),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("opencode"),
+        threadId,
+        runtimeMode: "full-access",
+      });
+      const started = yield* adapter.sendTurn({
+        threadId,
+        input: "Stop this",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("opencode"),
+          model: "openai/gpt-5",
+        },
+      });
+
+      yield* adapter.interruptTurn(threadId, started.turnId);
+      const events = Array.from(yield* Fiber.join(eventsFiber).pipe(Effect.timeout("1 second")));
+      const sessions = yield* adapter.listSessions();
+      const session = sessions.find((entry) => entry.threadId === threadId);
+
+      assert.deepEqual(runtimeMock.state.abortCalls, ["http://127.0.0.1:9999/session"]);
+      assert.equal(events.at(-1)?.type, "turn.aborted");
+      assert.equal(events.at(-1)?.turnId, started.turnId);
+      assert.equal(session?.status, "ready");
+      assert.equal(session?.activeTurnId, undefined);
+      assert.equal(session?.lastError, undefined);
+    }),
+  );
+
+  it.effect("does not abort the OpenCode session for a stale turn interrupt", () =>
+    Effect.gen(function* () {
+      const adapter = yield* OpenCodeAdapter;
+      const threadId = asThreadId("thread-interrupt-stale-turn");
+
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("opencode"),
+        threadId,
+        runtimeMode: "full-access",
+      });
+      const started = yield* adapter.sendTurn({
+        threadId,
+        input: "Keep running",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("opencode"),
+          model: "openai/gpt-5",
+        },
+      });
+
+      yield* adapter.interruptTurn(threadId, TurnId.make("opencode-turn-stale"));
+      const sessions = yield* adapter.listSessions();
+      const session = sessions.find((entry) => entry.threadId === threadId);
+
+      assert.deepEqual(runtimeMock.state.abortCalls, []);
+      assert.equal(session?.status, "running");
+      assert.equal(session?.activeTurnId, started.turnId);
+    }),
+  );
+
+  it.effect("clears active session state when interrupt finds an already-gone session", () =>
+    Effect.gen(function* () {
+      const adapter = yield* OpenCodeAdapter;
+      const threadId = asThreadId("thread-interrupt-abort-failure");
+      const eventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.filter((event) => event.threadId === threadId),
+        Stream.take(4),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("opencode"),
+        threadId,
+        runtimeMode: "full-access",
+      });
+      const started = yield* adapter.sendTurn({
+        threadId,
+        input: "Stop this",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("opencode"),
+          model: "openai/gpt-5",
+        },
+      });
+      runtimeMock.state.abortError = new Error("session already gone");
+
+      const interruptExit = yield* Effect.exit(adapter.interruptTurn(threadId, started.turnId));
+      const events = Array.from(yield* Fiber.join(eventsFiber).pipe(Effect.timeout("1 second")));
+      const sessions = yield* adapter.listSessions();
+      const session = sessions.find((entry) => entry.threadId === threadId);
+
+      assert.equal(Exit.isSuccess(interruptExit), true);
+      assert.deepEqual(runtimeMock.state.abortCalls, ["http://127.0.0.1:9999/session"]);
+      assert.equal(events.at(-1)?.type, "turn.aborted");
+      assert.equal(events.at(-1)?.turnId, started.turnId);
+      assert.equal(session?.status, "ready");
+      assert.equal(session?.activeTurnId, undefined);
+    }),
+  );
+
+  it.effect("marks the session error when interrupt abort fails before stopping the turn", () =>
+    Effect.gen(function* () {
+      const adapter = yield* OpenCodeAdapter;
+      const threadId = asThreadId("thread-interrupt-abort-real-failure");
+      const eventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.filter((event) => event.threadId === threadId),
+        Stream.take(3),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("opencode"),
+        threadId,
+        runtimeMode: "full-access",
+      });
+      const started = yield* adapter.sendTurn({
+        threadId,
+        input: "Stop this",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("opencode"),
+          model: "openai/gpt-5",
+        },
+      });
+      runtimeMock.state.abortError = new Error("network down");
+
+      const error = yield* adapter.interruptTurn(threadId, started.turnId).pipe(Effect.flip);
+      const events = Array.from(yield* Fiber.join(eventsFiber).pipe(Effect.timeout("1 second")));
+      const sessions = yield* adapter.listSessions();
+      const session = sessions.find((entry) => entry.threadId === threadId);
+
+      assert.equal(error._tag, "ProviderAdapterRequestError");
+      assert.equal(error.method, "session.abort");
+      assert.equal(error.detail, "network down");
+      assert.deepEqual(runtimeMock.state.abortCalls, ["http://127.0.0.1:9999/session"]);
+      assert.deepEqual(
+        events.map((event) => event.type),
+        ["session.started", "thread.started", "turn.started"],
+      );
+      assert.equal(
+        events.some((event) => event.type === "turn.aborted"),
+        false,
+      );
+      assert.equal(session?.status, "error");
+      assert.equal(session?.activeTurnId, undefined);
+      assert.equal(session?.lastError, "network down");
     }),
   );
 
