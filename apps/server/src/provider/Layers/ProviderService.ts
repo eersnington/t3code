@@ -707,12 +707,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         const routed = yield* resolveRoutableSession({
           threadId: input.threadId,
           operation: "ProviderService.interruptTurn",
-          allowRecovery: false,
+          allowRecovery: true,
         });
         metricProvider = routed.adapter.provider;
-        if (!routed.isActive) {
-          return;
-        }
         yield* Effect.annotateCurrentSpan({
           "provider.operation": "interrupt-turn",
           "provider.kind": routed.adapter.provider,
