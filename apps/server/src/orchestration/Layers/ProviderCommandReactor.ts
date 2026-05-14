@@ -26,10 +26,7 @@ import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
 
 import { resolveThreadWorkspaceCwd } from "../../checkpointing/Utils.ts";
 import { increment, orchestrationEventsProcessedTotal } from "../../observability/Metrics.ts";
-import {
-  ProviderAdapterRequestError,
-  ProviderAdapterValidationError,
-} from "../../provider/Errors.ts";
+import { ProviderAdapterRequestError } from "../../provider/Errors.ts";
 import type { ProviderServiceError } from "../../provider/Errors.ts";
 import { TextGeneration } from "../../textGeneration/TextGeneration.ts";
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
@@ -43,9 +40,7 @@ import { ServerSettingsService } from "../../serverSettings.ts";
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
 const isProviderAdapterRequestError = Schema.is(ProviderAdapterRequestError);
-const isProviderAdapterValidationError = Schema.is(ProviderAdapterValidationError);
 const isProviderDriverKind = Schema.is(ProviderDriverKind);
-const OPEN_CODE_BUSY_TURN_MESSAGE = "OpenCode is still running a turn for this thread.";
 
 type ProviderIntentEvent = Extract<
   OrchestrationEvent,
@@ -126,22 +121,6 @@ function findProviderAdapterRequestError(
 ): ProviderAdapterRequestError | undefined {
   const failReason = cause.reasons.find(Cause.isFailReason);
   return isProviderAdapterRequestError(failReason?.error) ? failReason.error : undefined;
-}
-
-function findProviderAdapterValidationError(
-  cause: Cause.Cause<unknown>,
-): ProviderAdapterValidationError | undefined {
-  const failReason = cause.reasons.find(Cause.isFailReason);
-  return isProviderAdapterValidationError(failReason?.error) ? failReason.error : undefined;
-}
-
-function isOpenCodeBusyTurnError(cause: Cause.Cause<unknown>): boolean {
-  const error = findProviderAdapterValidationError(cause);
-  return (
-    error?.provider === "opencode" &&
-    error.operation === "sendTurn" &&
-    error.issue.startsWith(OPEN_CODE_BUSY_TURN_MESSAGE)
-  );
 }
 
 function isUnknownPendingApprovalRequestError(cause: Cause.Cause<ProviderServiceError>): boolean {
@@ -776,13 +755,6 @@ const make = Effect.gen(function* () {
     const handleTurnStartFailure = (cause: Cause.Cause<unknown>) => {
       if (Cause.hasInterruptsOnly(cause)) {
         return Effect.void;
-      }
-      if (isOpenCodeBusyTurnError(cause)) {
-        return Effect.logInfo("provider command reactor ignored turn start while opencode busy", {
-          eventType: event.type,
-          threadId: event.payload.threadId,
-          messageId: event.payload.messageId,
-        });
       }
       const detail = formatFailureDetail(cause);
       return setThreadSessionErrorOnTurnStartFailure({

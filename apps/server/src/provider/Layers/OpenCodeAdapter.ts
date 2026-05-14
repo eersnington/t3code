@@ -57,6 +57,16 @@ interface OpenCodeTurnSnapshot {
   readonly items: Array<unknown>;
 }
 
+interface OpenCodeSubmittedTurn {
+  readonly turnId: TurnId;
+  readonly model: string | undefined;
+  readonly agent: string | undefined;
+  readonly variant: string | undefined;
+  userMessageId: string | undefined;
+  assistantMessageId: string | undefined;
+  started: boolean;
+}
+
 type OpenCodeSubscribedEvent =
   Awaited<ReturnType<OpencodeClient["event"]["subscribe"]>> extends {
     readonly stream: AsyncIterable<infer TEvent>;
@@ -86,6 +96,8 @@ interface OpenCodeSessionContext {
   readonly pendingPermissions: Map<string, PermissionRequest>;
   readonly pendingQuestions: Map<string, QuestionRequest>;
   readonly messageRoleById: Map<string, "user" | "assistant">;
+  readonly submittedTurns: Array<OpenCodeSubmittedTurn>;
+  readonly assistantMessageTurnIds: Map<string, TurnId>;
   readonly partById: Map<string, Part>;
   readonly emittedTextByPartId: Map<string, string>;
   readonly completedAssistantPartIds: Set<string>;
@@ -377,6 +389,61 @@ function messageRoleForPart(
   return part.type === "tool" ? "assistant" : undefined;
 }
 
+function recordOpenCodeUserMessage(context: OpenCodeSessionContext, messageId: string) {
+  const existing = context.submittedTurns.find((turn) => turn.userMessageId === messageId);
+  if (existing) {
+    return;
+  }
+  const next = context.submittedTurns.find((turn) => turn.userMessageId === undefined);
+  if (next) {
+    next.userMessageId = messageId;
+  }
+}
+
+function recordOpenCodeAssistantMessage(
+  context: OpenCodeSessionContext,
+  input: {
+    readonly messageId: string;
+    readonly parentId: string | undefined;
+  },
+): TurnId | undefined {
+  const existing = context.submittedTurns.find(
+    (turn) => turn.assistantMessageId === input.messageId,
+  );
+  if (existing) {
+    return existing.turnId;
+  }
+
+  const byParent = input.parentId
+    ? context.submittedTurns.find((turn) => turn.userMessageId === input.parentId)
+    : undefined;
+  const target =
+    byParent ?? context.submittedTurns.find((turn) => turn.assistantMessageId === undefined);
+  if (!target) {
+    return undefined;
+  }
+  target.assistantMessageId = input.messageId;
+  context.assistantMessageTurnIds.set(input.messageId, target.turnId);
+  return target.turnId;
+}
+
+function turnIdForPart(
+  context: OpenCodeSessionContext,
+  part: Pick<Part, "messageID">,
+): TurnId | undefined {
+  return context.assistantMessageTurnIds.get(part.messageID) ?? context.activeTurnId;
+}
+
+function isAssistantMessageFinished(info: {
+  readonly time?: { readonly completed?: unknown } | undefined;
+  readonly error?: unknown;
+  readonly finish?: unknown;
+}): boolean {
+  return (
+    info.time?.completed !== undefined || info.error !== undefined || info.finish !== undefined
+  );
+}
+
 function detailFromToolPart(part: Extract<Part, { type: "tool" }>): string | undefined {
   switch (part.state.status) {
     case "completed":
@@ -424,6 +491,17 @@ function clearActiveOpenCodeTurn(context: OpenCodeSessionContext) {
   context.activeVariant = undefined;
 }
 
+function removeSubmittedOpenCodeTurn(context: OpenCodeSessionContext, turnId: TurnId) {
+  const index = context.submittedTurns.findIndex((turn) => turn.turnId === turnId);
+  if (index < 0) {
+    return;
+  }
+  const [removed] = context.submittedTurns.splice(index, 1);
+  if (removed?.assistantMessageId) {
+    context.assistantMessageTurnIds.delete(removed.assistantMessageId);
+  }
+}
+
 function openCodeRuntimeErrorStatus(cause: OpenCodeRuntimeError): number | undefined {
   const rawCause = cause.cause;
   if (!rawCause || typeof rawCause !== "object" || !("response" in rawCause)) {
@@ -434,6 +512,10 @@ function openCodeRuntimeErrorStatus(cause: OpenCodeRuntimeError): number | undef
     return undefined;
   }
   return typeof response.status === "number" ? response.status : undefined;
+}
+
+function isOpenCodeGlobalEventUnavailable(cause: OpenCodeRuntimeError): boolean {
+  return openCodeRuntimeErrorStatus(cause) === 404;
 }
 
 function isOpenCodeAbortAlreadySettled(cause: unknown): boolean {
@@ -580,6 +662,51 @@ export function makeOpenCodeAdapter(
       },
     ) => writeNativeEvent(threadId, event).pipe(Effect.catchCause(() => Effect.void));
 
+    const startSubmittedOpenCodeTurn = Effect.fn("startSubmittedOpenCodeTurn")(function* (
+      context: OpenCodeSessionContext,
+      submitted: OpenCodeSubmittedTurn,
+    ) {
+      if (submitted.started) {
+        return;
+      }
+      submitted.started = true;
+      context.activeTurnId = submitted.turnId;
+      context.activeAgent = submitted.agent;
+      context.activeVariant = submitted.variant;
+      yield* updateProviderSession(
+        context,
+        {
+          status: "running",
+          activeTurnId: submitted.turnId,
+          model: submitted.model ?? context.session.model,
+        },
+        { clearLastError: true },
+      );
+
+      yield* emit({
+        ...(yield* buildEventBase({
+          threadId: context.session.threadId,
+          turnId: submitted.turnId,
+        })),
+        type: "turn.started",
+        payload: {
+          model: submitted.model ?? context.session.model,
+          ...(submitted.variant ? { effort: submitted.variant } : {}),
+        },
+      });
+    });
+
+    const startNextQueuedOpenCodeTurn = Effect.fn("startNextQueuedOpenCodeTurn")(function* (
+      context: OpenCodeSessionContext,
+    ) {
+      const next = context.submittedTurns.find((turn) => !turn.started);
+      if (!next) {
+        return false;
+      }
+      yield* startSubmittedOpenCodeTurn(context, next);
+      return true;
+    });
+
     const emitUnexpectedExit = Effect.fn("emitUnexpectedExit")(function* (
       context: OpenCodeSessionContext,
       message: string,
@@ -721,12 +848,29 @@ export function makeOpenCodeAdapter(
       switch (event.type) {
         case "message.updated": {
           context.messageRoleById.set(event.properties.info.id, event.properties.info.role);
+          if (event.properties.info.role === "user") {
+            recordOpenCodeUserMessage(context, event.properties.info.id);
+          }
           if (event.properties.info.role === "assistant") {
+            const assistantTurnId = recordOpenCodeAssistantMessage(context, {
+              messageId: event.properties.info.id,
+              parentId:
+                "parentID" in event.properties.info &&
+                typeof event.properties.info.parentID === "string"
+                  ? event.properties.info.parentID
+                  : undefined,
+            });
             for (const part of context.partById.values()) {
               if (part.messageID !== event.properties.info.id) {
                 continue;
               }
-              yield* emitAssistantTextDelta(context, part, turnId, event);
+              yield* emitAssistantTextDelta(context, part, assistantTurnId ?? turnId, event);
+            }
+            if (
+              assistantTurnId === context.activeTurnId &&
+              isAssistantMessageFinished(event.properties.info)
+            ) {
+              yield* completeActiveOpenCodeTurn(context, event);
             }
           }
           break;
@@ -746,6 +890,7 @@ export function makeOpenCodeAdapter(
           if (role !== "assistant") {
             break;
           }
+          const partTurnId = turnIdForPart(context, existingPart);
           const streamKind = resolveTextStreamKind(existingPart);
           const delta = event.properties.delta;
           if (delta.length === 0) {
@@ -769,7 +914,7 @@ export function makeOpenCodeAdapter(
           yield* emit({
             ...(yield* buildEventBase({
               threadId: context.session.threadId,
-              turnId,
+              turnId: partTurnId,
               itemId: event.properties.partID,
               raw: event,
             })),
@@ -788,7 +933,7 @@ export function makeOpenCodeAdapter(
           const messageRole = messageRoleForPart(context, part);
 
           if (messageRole === "assistant") {
-            yield* emitAssistantTextDelta(context, part, turnId, event);
+            yield* emitAssistantTextDelta(context, part, turnIdForPart(context, part), event);
           }
 
           if (part.type === "tool") {
@@ -813,7 +958,7 @@ export function makeOpenCodeAdapter(
             const runtimeEvent: ProviderRuntimeEvent = {
               ...(yield* buildEventBase({
                 threadId: context.session.threadId,
-                turnId,
+                turnId: turnIdForPart(context, part),
                 itemId: part.callID,
                 createdAt: toolStateCreatedAt(part),
                 raw: event,
@@ -950,14 +1095,14 @@ export function makeOpenCodeAdapter(
             break;
           }
 
-          if (event.properties.status.type === "idle" && turnId) {
-            yield* completeActiveOpenCodeTurn(context, event);
+          if (event.properties.status.type === "idle") {
+            yield* completeAllPendingOpenCodeTurns(context, event);
           }
           break;
         }
 
         case "session.idle": {
-          yield* completeActiveOpenCodeTurn(context, event);
+          yield* completeAllPendingOpenCodeTurns(context, event);
           break;
         }
 
@@ -1016,7 +1161,6 @@ export function makeOpenCodeAdapter(
         return;
       }
       clearActiveOpenCodeTurn(context);
-      yield* updateProviderSession(context, { status: "ready" }, { clearActiveTurnId: true });
       yield* emit({
         ...(yield* buildEventBase({
           threadId: context.session.threadId,
@@ -1028,6 +1172,26 @@ export function makeOpenCodeAdapter(
           state: "completed",
         },
       });
+      removeSubmittedOpenCodeTurn(context, turnId);
+      const startedNext = yield* startNextQueuedOpenCodeTurn(context);
+      if (!startedNext) {
+        yield* updateProviderSession(context, { status: "ready" }, { clearActiveTurnId: true });
+      }
+    });
+
+    const completeAllPendingOpenCodeTurns = Effect.fn("completeAllPendingOpenCodeTurns")(function* (
+      context: OpenCodeSessionContext,
+      event: OpenCodeSubscribedEvent,
+    ) {
+      while (context.activeTurnId || context.submittedTurns.some((turn) => !turn.started)) {
+        if (!context.activeTurnId) {
+          const startedNext = yield* startNextQueuedOpenCodeTurn(context);
+          if (!startedNext) {
+            break;
+          }
+        }
+        yield* completeActiveOpenCodeTurn(context, event);
+      }
     });
 
     const startEventPump = Effect.fn("startEventPump")(function* (context: OpenCodeSessionContext) {
@@ -1043,7 +1207,7 @@ export function makeOpenCodeAdapter(
 
       // Fibers forked into `context.sessionScope` are interrupted
       // automatically when the scope closes — no bookkeeping required.
-      yield* Effect.flatMap(
+      const runGlobalEvents = Effect.flatMap(
         runOpenCodeSdk("global.event", () =>
           context.client.global.event({
             signal: eventsAbortController.signal,
@@ -1069,7 +1233,28 @@ export function makeOpenCodeAdapter(
               return handleSubscribedEvent(context, event.payload);
             }),
           ),
-      ).pipe(
+      );
+      const runLegacyEvents = Effect.flatMap(
+        runOpenCodeSdk("event.subscribe", () =>
+          context.client.event.subscribe(
+            { directory: context.directory },
+            { signal: eventsAbortController.signal },
+          ),
+        ),
+        (subscription) =>
+          Stream.fromAsyncIterable(
+            subscription.stream,
+            (cause) =>
+              new OpenCodeRuntimeError({
+                operation: "event.subscribe",
+                detail: openCodeRuntimeErrorDetail(cause),
+                cause,
+              }),
+          ).pipe(Stream.runForEach((event) => handleSubscribedEvent(context, event))),
+      );
+
+      yield* runGlobalEvents.pipe(
+        Effect.catchIf(isOpenCodeGlobalEventUnavailable, () => runLegacyEvents),
         Effect.exit,
         Effect.flatMap((exit) =>
           Effect.gen(function* () {
@@ -1199,6 +1384,8 @@ export function makeOpenCodeAdapter(
           partById: new Map(),
           emittedTextByPartId: new Map(),
           messageRoleById: new Map(),
+          submittedTurns: [],
+          assistantMessageTurnIds: new Map(),
           completedAssistantPartIds: new Set(),
           turns: [],
           activeTurnId: undefined,
@@ -1231,14 +1418,6 @@ export function makeOpenCodeAdapter(
 
     const sendTurn: OpenCodeAdapterShape["sendTurn"] = Effect.fn("sendTurn")(function* (input) {
       const context = ensureSessionContext(sessions, input.threadId);
-      if (context.activeTurnId !== undefined) {
-        return yield* new ProviderAdapterValidationError({
-          provider: PROVIDER,
-          operation: "sendTurn",
-          issue:
-            "OpenCode is still running a turn for this thread. Wait for it to complete or stop it before sending another prompt.",
-        });
-      }
       const turnId = TurnId.make(`opencode-turn-${yield* Random.nextUUIDv4}`);
       const modelSelection =
         input.modelSelection ??
@@ -1280,28 +1459,20 @@ export function makeOpenCodeAdapter(
 
       const agent = getModelSelectionStringOptionValue(modelSelection, "agent");
       const variant = getModelSelectionStringOptionValue(modelSelection, "variant");
+      const submittedTurn: OpenCodeSubmittedTurn = {
+        turnId,
+        model: modelSelection?.model ?? context.session.model,
+        agent: agent ?? (input.interactionMode === "plan" ? "plan" : undefined),
+        variant,
+        userMessageId: undefined,
+        assistantMessageId: undefined,
+        started: false,
+      };
+      context.submittedTurns.push(submittedTurn);
 
-      context.activeTurnId = turnId;
-      context.activeAgent = agent ?? (input.interactionMode === "plan" ? "plan" : undefined);
-      context.activeVariant = variant;
-      yield* updateProviderSession(
-        context,
-        {
-          status: "running",
-          activeTurnId: turnId,
-          model: modelSelection?.model ?? context.session.model,
-        },
-        { clearLastError: true },
-      );
-
-      yield* emit({
-        ...(yield* buildEventBase({ threadId: input.threadId, turnId })),
-        type: "turn.started",
-        payload: {
-          model: modelSelection?.model ?? context.session.model,
-          ...(variant ? { effort: variant } : {}),
-        },
-      });
+      if (context.activeTurnId === undefined) {
+        yield* startSubmittedOpenCodeTurn(context, submittedTurn);
+      }
 
       yield* runOpenCodeSdk("session.promptAsync", () =>
         context.client.session.promptAsync({
@@ -1313,32 +1484,34 @@ export function makeOpenCodeAdapter(
         }),
       ).pipe(
         Effect.mapError(toRequestError),
-        // On failure: clear active-turn state, flip the session back to ready
-        // with lastError set, emit turn.aborted, then let the typed error
-        // propagate. We don't need to rebuild the error here — `toRequestError`
-        // already produced the right shape.
         Effect.tapError((requestError) =>
           Effect.gen(function* () {
-            clearActiveOpenCodeTurn(context);
-            yield* updateProviderSession(
-              context,
-              {
-                status: "ready",
-                model: modelSelection?.model ?? context.session.model,
-                lastError: requestError.detail,
-              },
-              { clearActiveTurnId: true },
-            );
-            yield* emit({
-              ...(yield* buildEventBase({
-                threadId: input.threadId,
-                turnId,
-              })),
-              type: "turn.aborted",
-              payload: {
-                reason: requestError.detail,
-              },
-            });
+            removeSubmittedOpenCodeTurn(context, turnId);
+            if (context.activeTurnId === turnId) {
+              clearActiveOpenCodeTurn(context);
+              const startedNext = yield* startNextQueuedOpenCodeTurn(context);
+              if (!startedNext) {
+                yield* updateProviderSession(
+                  context,
+                  {
+                    status: "ready",
+                    model: modelSelection?.model ?? context.session.model,
+                    lastError: requestError.detail,
+                  },
+                  { clearActiveTurnId: true },
+                );
+              }
+              yield* emit({
+                ...(yield* buildEventBase({
+                  threadId: input.threadId,
+                  turnId,
+                })),
+                type: "turn.aborted",
+                payload: {
+                  reason: requestError.detail,
+                },
+              });
+            }
           }),
         ),
       );

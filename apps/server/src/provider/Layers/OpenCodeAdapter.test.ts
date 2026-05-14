@@ -71,6 +71,7 @@ const runtimeMock = {
     revertCalls: [] as Array<{ sessionID: string; messageID?: string }>,
     promptCalls: [] as Array<unknown>,
     promptAsyncError: null as Error | null,
+    globalEventError: null as unknown,
     closeError: null as Error | null,
     messages: [] as MessageEntry[],
     subscribedEvents: [] as unknown[],
@@ -97,6 +98,7 @@ const runtimeMock = {
     this.state.revertCalls.length = 0;
     this.state.promptCalls.length = 0;
     this.state.promptAsyncError = null;
+    this.state.globalEventError = null;
     this.state.closeError = null;
     this.state.messages = [];
     this.state.subscribedEvents = [];
@@ -187,9 +189,41 @@ const OpenCodeRuntimeTestDouble: OpenCodeRuntimeShape = {
               : runtimeMock.state.messages;
         },
       },
+      event: {
+        subscribe: async (_parameters?: unknown, options?: { readonly signal?: AbortSignal }) => ({
+          stream: (async function* () {
+            let index = 0;
+            while (options?.signal?.aborted !== true) {
+              while (index < runtimeMock.state.subscribedEvents.length) {
+                const event = runtimeMock.state.subscribedEvents[index];
+                index += 1;
+                yield toGlobalTestEvent(event).payload;
+              }
+              if (!runtimeMock.state.keepSubscribedStreamOpen) {
+                return;
+              }
+              const shouldContinue = await new Promise<boolean>((resolve) => {
+                if (options?.signal?.aborted === true) {
+                  resolve(false);
+                  return;
+                }
+                const abort = () => resolve(false);
+                options?.signal?.addEventListener("abort", abort, { once: true });
+                runtimeMock.state.subscribedEventWaiters.push(() => resolve(true));
+              });
+              if (!shouldContinue) {
+                return;
+              }
+            }
+          })(),
+        }),
+      },
       global: {
         event: async (options?: { readonly signal?: AbortSignal }) => ({
           stream: (async function* () {
+            if (runtimeMock.state.globalEventError) {
+              throw runtimeMock.state.globalEventError;
+            }
             let index = 0;
             while (options?.signal?.aborted !== true) {
               while (index < runtimeMock.state.subscribedEvents.length) {
@@ -493,14 +527,14 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
     }),
   );
 
-  it.effect("rejects overlapping turns without replacing the active turn", () =>
+  it.effect("queues overlapping turns and drains them when OpenCode becomes idle", () =>
     Effect.gen(function* () {
       const adapter = yield* OpenCodeAdapter;
       const threadId = asThreadId("thread-overlapping-turns");
       runtimeMock.state.keepSubscribedStreamOpen = true;
       const eventsFiber = yield* adapter.streamEvents.pipe(
         Stream.filter((event) => event.threadId === threadId),
-        Stream.take(4),
+        Stream.take(6),
         Stream.runCollect,
         Effect.forkChild,
       );
@@ -519,23 +553,20 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
         },
       });
 
-      const secondSendError = yield* adapter
-        .sendTurn({
-          threadId,
-          input: "Second prompt",
-          modelSelection: {
-            instanceId: ProviderInstanceId.make("opencode"),
-            model: "openai/gpt-5",
-          },
-        })
-        .pipe(Effect.flip);
+      const queued = yield* adapter.sendTurn({
+        threadId,
+        input: "Second prompt",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("opencode"),
+          model: "openai/gpt-5",
+        },
+      });
 
       const runningSession = (yield* adapter.listSessions()).find(
         (entry) => entry.threadId === threadId,
       );
-      assert.equal(secondSendError._tag, "ProviderAdapterValidationError");
       assert.equal(runningSession?.activeTurnId, started.turnId);
-      assert.equal(runtimeMock.state.promptCalls.length, 1);
+      assert.equal(runtimeMock.state.promptCalls.length, 2);
 
       runtimeMock.publishSubscribedEvent({
         type: "session.status",
@@ -554,9 +585,121 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
       );
       assert.deepEqual(
         events.map((event) => event.type),
-        ["session.started", "thread.started", "turn.started", "turn.completed"],
+        [
+          "session.started",
+          "thread.started",
+          "turn.started",
+          "turn.completed",
+          "turn.started",
+          "turn.completed",
+        ],
       );
-      assert.equal(events.at(-1)?.turnId, started.turnId);
+      assert.equal(events[2]?.turnId, started.turnId);
+      assert.equal(events[3]?.turnId, started.turnId);
+      assert.equal(events[4]?.turnId, queued.turnId);
+      assert.equal(events[5]?.turnId, queued.turnId);
+      assert.equal(completedSession?.status, "ready");
+      assert.equal(completedSession?.activeTurnId, undefined);
+    }),
+  );
+
+  it.effect("promotes queued OpenCode turns when assistant messages complete", () =>
+    Effect.gen(function* () {
+      const adapter = yield* OpenCodeAdapter;
+      const threadId = asThreadId("thread-queued-assistant-boundaries");
+      runtimeMock.state.keepSubscribedStreamOpen = true;
+      const eventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.filter((event) => event.threadId === threadId),
+        Stream.take(6),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("opencode"),
+        threadId,
+        runtimeMode: "full-access",
+      });
+      const first = yield* adapter.sendTurn({
+        threadId,
+        input: "what is your take on SST",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("opencode"),
+          model: "openai/gpt-5",
+        },
+      });
+      const second = yield* adapter.sendTurn({
+        threadId,
+        input: "stop I meant alchemy",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("opencode"),
+          model: "openai/gpt-5",
+        },
+      });
+
+      runtimeMock.publishSubscribedEvent({
+        type: "message.updated",
+        properties: {
+          sessionID: "http://127.0.0.1:9999/session",
+          info: { id: "user-1", role: "user" },
+        },
+      });
+      runtimeMock.publishSubscribedEvent({
+        type: "message.updated",
+        properties: {
+          sessionID: "http://127.0.0.1:9999/session",
+          info: { id: "user-2", role: "user" },
+        },
+      });
+      runtimeMock.publishSubscribedEvent({
+        type: "message.updated",
+        properties: {
+          sessionID: "http://127.0.0.1:9999/session",
+          info: {
+            id: "assistant-1",
+            role: "assistant",
+            parentID: "user-1",
+            time: { created: 1, completed: 2 },
+            finish: "stop",
+          },
+        },
+      });
+      runtimeMock.publishSubscribedEvent({
+        type: "message.updated",
+        properties: {
+          sessionID: "http://127.0.0.1:9999/session",
+          info: {
+            id: "assistant-2",
+            role: "assistant",
+            parentID: "user-2",
+            time: { created: 3, completed: 4 },
+            finish: "stop",
+          },
+        },
+      });
+      runtimeMock.state.keepSubscribedStreamOpen = false;
+
+      const events = Array.from(yield* Fiber.join(eventsFiber).pipe(Effect.timeout("1 second")));
+      const completedSession = (yield* adapter.listSessions()).find(
+        (entry) => entry.threadId === threadId,
+      );
+
+      assert.equal(runtimeMock.state.promptCalls.length, 2);
+      assert.deepEqual(
+        events.map((event) => event.type),
+        [
+          "session.started",
+          "thread.started",
+          "turn.started",
+          "turn.completed",
+          "turn.started",
+          "turn.completed",
+        ],
+      );
+      assert.equal(events[2]?.turnId, first.turnId);
+      assert.equal(events[3]?.turnId, first.turnId);
+      assert.equal(events[4]?.turnId, second.turnId);
+      assert.equal(events[5]?.turnId, second.turnId);
       assert.equal(completedSession?.status, "ready");
       assert.equal(completedSession?.activeTurnId, undefined);
     }),
@@ -615,6 +758,55 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
         events.map((event) => event.type),
         ["session.started", "thread.started", "turn.started", "turn.completed"],
       );
+    }),
+  );
+
+  it.effect("falls back to legacy event.subscribe when global.event is unavailable", () =>
+    Effect.gen(function* () {
+      const adapter = yield* OpenCodeAdapter;
+      const threadId = asThreadId("thread-global-event-fallback");
+      runtimeMock.state.keepSubscribedStreamOpen = true;
+      runtimeMock.state.globalEventError = {
+        response: { status: 404 },
+        error: { message: "not found" },
+      };
+      const eventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.filter((event) => event.threadId === threadId),
+        Stream.take(4),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("opencode"),
+        threadId,
+        runtimeMode: "full-access",
+      });
+      const started = yield* adapter.sendTurn({
+        threadId,
+        input: "Finish through legacy events",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("opencode"),
+          model: "openai/gpt-5",
+        },
+      });
+      runtimeMock.publishSubscribedEvent({
+        type: "session.status",
+        properties: {
+          sessionID: "http://127.0.0.1:9999/session",
+          status: {
+            type: "idle",
+          },
+        },
+      });
+      runtimeMock.state.keepSubscribedStreamOpen = false;
+
+      const events = Array.from(yield* Fiber.join(eventsFiber).pipe(Effect.timeout("1 second")));
+      assert.deepEqual(
+        events.map((event) => event.type),
+        ["session.started", "thread.started", "turn.started", "turn.completed"],
+      );
+      assert.equal(events.at(-1)?.turnId, started.turnId);
     }),
   );
 
